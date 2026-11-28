@@ -71,3 +71,53 @@ func TestCalcTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestCalcAllowNonIdempotent(t *testing.T) {
+	testCases := []struct {
+		endpoint *config.Endpoint
+		allow    bool
+	}{
+		{
+			endpoint: &config.Endpoint{},
+			allow:    false,
+		},
+		{
+			endpoint: &config.Endpoint{Retry: &config.Retry{}},
+			allow:    false,
+		},
+		{
+			endpoint: &config.Endpoint{Retry: &config.Retry{AllowNonIdempotent: true}},
+			allow:    true,
+		},
+	}
+	for _, testCase := range testCases {
+		allow := calcAllowNonIdempotent(testCase.endpoint)
+		if allow != testCase.allow {
+			t.Errorf("calcAllowNonIdempotent(%v) = %v, want %v", testCase.endpoint, allow, testCase.allow)
+		}
+	}
+}
+
+func TestIsIdempotentMethod(t *testing.T) {
+	testCases := []struct {
+		method     string
+		idempotent bool
+	}{
+		{method: "GET", idempotent: true},
+		{method: "HEAD", idempotent: true},
+		{method: "OPTIONS", idempotent: true},
+		{method: "TRACE", idempotent: true},
+		{method: "PUT", idempotent: true},
+		{method: "DELETE", idempotent: true},
+		{method: "POST", idempotent: false},
+		{method: "PATCH", idempotent: false},
+		{method: "CONNECT", idempotent: false},
+		{method: "", idempotent: false},
+	}
+	for _, testCase := range testCases {
+		idempotent := isIdempotentMethod(testCase.method)
+		if idempotent != testCase.idempotent {
+			t.Errorf("isIdempotentMethod(%q) = %v, want %v", testCase.method, idempotent, testCase.idempotent)
+		}
+	}
+}

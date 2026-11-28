@@ -16,10 +16,11 @@ var (
 )
 
 type retryStrategy struct {
-	attempts      int
-	timeout       time.Duration
-	perTryTimeout time.Duration
-	conditions    []condition.Condition
+	attempts           int
+	timeout            time.Duration
+	perTryTimeout      time.Duration
+	conditions         []condition.Condition
+	allowNonIdempotent bool
 }
 
 func calcTimeout(endpoint *config.Endpoint) time.Duration {
@@ -56,14 +57,34 @@ func calcPerTryTimeout(endpoint *config.Endpoint) time.Duration {
 	return perTryTimeout
 }
 
+// calcAllowNonIdempotent reports whether the endpoint explicitly allows
+// re-executing one-shot (non-idempotent) operations.
+func calcAllowNonIdempotent(endpoint *config.Endpoint) bool {
+	return endpoint.Retry != nil && endpoint.Retry.AllowNonIdempotent
+}
+
+// isIdempotentMethod reports whether the HTTP method is idempotent as defined
+// by RFC 9110 section 9.2.2: GET, HEAD, OPTIONS and TRACE are safe, PUT and
+// DELETE are idempotent. Any other method (POST, PATCH, ...) denotes a
+// one-shot operation that must not be re-executed once forwarded upstream.
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func prepareRetryStrategy(e *config.Endpoint) (*retryStrategy, error) {
 	if e.Stream && e.Retry != nil {
 		return nil, errors.New("cannot configure retry strategy for stream endpoints")
 	}
 	strategy := &retryStrategy{
-		attempts:      calcAttempts(e),
-		timeout:       calcTimeout(e),
-		perTryTimeout: calcPerTryTimeout(e),
+		attempts:           calcAttempts(e),
+		timeout:            calcTimeout(e),
+		perTryTimeout:      calcPerTryTimeout(e),
+		allowNonIdempotent: calcAllowNonIdempotent(e),
 	}
 	conditions, err := parseRetryConditon(e)
 	if err != nil {

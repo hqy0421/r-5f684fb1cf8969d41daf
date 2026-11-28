@@ -209,6 +209,14 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 				if !retryFeature.Enabled() {
 					break
 				}
+				// A one-shot (non-idempotent) operation has already been forwarded
+				// upstream by a previous attempt: it must not be executed again,
+				// neither for retryable backend status codes nor for connection
+				// errors, unless the endpoint explicitly allows it.
+				if !retryStrategy.allowNonIdempotent && !isIdempotentMethod(req.Method) {
+					log.Warnf("Skip retry for non-idempotent request: %s %s", req.Method, req.URL.String())
+					break
+				}
 				if err := retryBreaker.Allow(); err != nil {
 					if errors.Is(err, circuitbreaker.ErrNotAllowed) {
 						markBreaker(w, req, i)

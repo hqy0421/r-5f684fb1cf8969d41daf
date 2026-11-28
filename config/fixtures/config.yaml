@@ -33,6 +33,8 @@ endpoints:
     retry:
       attempts: 3
       perTryTimeout: 0.5s
+      # gRPC calls are POST (one-shot) operations: explicitly allow re-executing them
+      allowNonIdempotent: true
       conditions:
         - byStatusCode: '502-504'
         - byHeader:

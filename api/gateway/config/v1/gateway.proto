@@ -78,6 +78,10 @@ message Retry {
     repeated Condition conditions = 3;
     // primary,secondary
     repeated string priorities = 4;
+    // allow retrying non-idempotent (one-shot) requests such as POST and PATCH.
+    // by default, a one-shot request that has been forwarded upstream is never
+    // re-executed, neither on retryable backend status codes nor on connection errors.
+    bool allow_non_idempotent = 5;
 }
 
 message Condition {

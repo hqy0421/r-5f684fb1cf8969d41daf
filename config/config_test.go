@@ -51,6 +51,7 @@ func equalTo() *configv1.Gateway {
 							Value: "14",
 						}}},
 					},
+					AllowNonIdempotent: true,
 				},
 			},
 		},

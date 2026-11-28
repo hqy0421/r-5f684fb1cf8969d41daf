@@ -3,10 +3,12 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +73,8 @@ func TestProxy(t *testing.T) {
 						ByStatusCode: "500-504",
 					},
 				}},
+				// POST is a one-shot operation: retries must be explicitly allowed
+				AllowNonIdempotent: true,
 			},
 		}},
 	}
@@ -142,6 +146,174 @@ func TestProxy(t *testing.T) {
 			t.Fatalf("want %+v but got %+v", b, w.body.Bytes())
 		}
 	}
+}
+
+func TestOneShotOperationRetry(t *testing.T) {
+	retryConditions := []*config.Condition{{
+		Condition: &config.Condition_ByStatusCode{
+			ByStatusCode: "500-504",
+		},
+	}}
+	middlewareFactory := func(c *config.Middleware) (middleware.MiddlewareV2, error) {
+		return logging.Middleware(c)
+	}
+	newProxy := func(t *testing.T, method string, retry *config.Retry, roundTrip RoundTripperCloserFunc) *Proxy {
+		t.Helper()
+		c := &config.Gateway{
+			Name: "Test",
+			Endpoints: []*config.Endpoint{{
+				Protocol: config.Protocol_HTTP,
+				Path:     "/oneshot",
+				Method:   method,
+				Retry:    retry,
+			}},
+		}
+		clientFactory := func(*client.BuildContext, *config.Endpoint) (client.Client, error) {
+			return roundTrip, nil
+		}
+		p, err := New(clientFactory, middlewareFactory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Update(client.NewBuildContext(c), c); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("default: one-shot POST is not retried on retryable status", func(t *testing.T) {
+		calls := 0
+		p := newProxy(t, "POST", &config.Retry{Attempts: 3, Conditions: retryConditions},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("bad gateway")),
+				}, nil
+			}))
+		r := httptest.NewRequest("POST", "/oneshot", strings.NewReader("payload"))
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if calls != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", calls)
+		}
+		if w.statusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d", w.statusCode)
+		}
+		if w.body.String() != "bad gateway" {
+			t.Fatalf("expected upstream response forwarded as-is, got %q", w.body.String())
+		}
+	})
+
+	t.Run("default: one-shot POST is not retried on connection error", func(t *testing.T) {
+		calls := 0
+		p := newProxy(t, "POST", &config.Retry{Attempts: 3, Conditions: retryConditions},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return nil, errors.New("connection reset by peer")
+			}))
+		r := httptest.NewRequest("POST", "/oneshot", strings.NewReader("payload"))
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if calls != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", calls)
+		}
+		if w.statusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d", w.statusCode)
+		}
+	})
+
+	t.Run("default: one-shot PATCH is not retried", func(t *testing.T) {
+		calls := 0
+		p := newProxy(t, "PATCH", &config.Retry{Attempts: 3, Conditions: retryConditions},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: nopBody}, nil
+			}))
+		r := httptest.NewRequest("PATCH", "/oneshot", strings.NewReader("payload"))
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if calls != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", calls)
+		}
+		if w.statusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d", w.statusCode)
+		}
+	})
+
+	t.Run("default: idempotent PUT is retried on retryable status", func(t *testing.T) {
+		var bodies [][]byte
+		p := newProxy(t, "PUT", &config.Retry{Attempts: 3, Conditions: retryConditions},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				bodies = append(bodies, body)
+				if len(bodies) < 3 {
+					return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: nopBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: nopBody}, nil
+			}))
+		r := httptest.NewRequest("PUT", "/oneshot", strings.NewReader("payload"))
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if len(bodies) != 3 {
+			t.Fatalf("expected 3 upstream calls, got %d", len(bodies))
+		}
+		if w.statusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", w.statusCode)
+		}
+	})
+
+	t.Run("allowed: one-shot POST is retried with the same committed body", func(t *testing.T) {
+		var bodies [][]byte
+		p := newProxy(t, "POST", &config.Retry{Attempts: 3, Conditions: retryConditions, AllowNonIdempotent: true},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				bodies = append(bodies, body)
+				if len(bodies) < 3 {
+					return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: nopBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: nopBody}, nil
+			}))
+		r := httptest.NewRequest("POST", "/oneshot", strings.NewReader("payload"))
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if len(bodies) != 3 {
+			t.Fatalf("expected 3 upstream calls, got %d", len(bodies))
+		}
+		for i, b := range bodies {
+			if string(b) != "payload" {
+				t.Fatalf("attempt %d got body %q, want the committed business input %q", i, b, "payload")
+			}
+		}
+		if w.statusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", w.statusCode)
+		}
+	})
+
+	t.Run("client cancel stops waiting and further attempts", func(t *testing.T) {
+		calls := 0
+		var cancel context.CancelFunc
+		p := newProxy(t, "GET", &config.Retry{Attempts: 3, Conditions: retryConditions},
+			RoundTripperCloserFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				// the client disconnects while the first attempt is in flight
+				cancel()
+				return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: nopBody}, nil
+			}))
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		cancel = cancelFunc
+		defer cancelFunc()
+		r := httptest.NewRequest("GET", "/oneshot", nil).WithContext(ctx)
+		w := newResponseWriter()
+		p.ServeHTTP(w, r)
+		if calls != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", calls)
+		}
+		if w.statusCode != 499 {
+			t.Fatalf("expected 499, got %d", w.statusCode)
+		}
+	})
 }
 
 func TestRetryBreaker(t *testing.T) {
